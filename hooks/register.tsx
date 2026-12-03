@@ -14,7 +14,8 @@ import type { LoopSnapshot, LoopTimeline, PhaseBar } from '../types'
 const snapshot = atom({ plugin: 'loop-agents', key: 'snapshot' } as const, null)
 const isHidden = atom({ plugin: 'loop-agents', key: 'isHidden' } as const, false)
 
-/** An agent whose transcript hasn't moved in this long is taken as gone (a stopped workflow leaves "started" with no result). */
+/** An agent whose transcript hasn't moved in this long is taken as gone: the backstop for a run that hangs. A run that ends,
+ * finished or stopped, leaves its record (<session>/workflows/<runId>.json) and clears at the next poll. */
 const STALE_MS = 10 * 60 * 1000
 const POLL_MS = 5000
 const CHUNK = 1024 * 1024
@@ -37,6 +38,8 @@ const journals = new Map<string, Journal>()
 const agentStart = new Map<string, number>()
 /** Each run's workflow name and phase titles, from the script the Workflow tool saved for it. */
 const runMeta = new Map<string, { name: string; titles: string[] }>()
+/** Runs whose record is written: finished or stopped, never running again. */
+const ended = new Set<string>()
 let history: History = { files: {}, runs: {} }
 let order = 0
 let tick: { cancel: () => void } | undefined
@@ -358,6 +361,11 @@ async function refresh($: Engine): Promise<void> {
     // A workflow nobody has touched lately is finished or stopped: skip it whole.
     const newest = Math.max(journal.mtimeMs, ...[...moved.values()])
     if (now - newest > STALE_MS) continue
+    // A run that finished or was stopped has its record: its "started" agents without a result are gone, not running.
+    if (ended.has(wf.name) || (await $.fs.exists(join(sessionDir, 'workflows', `${wf.name}.json`)))) {
+      ended.add(wf.name)
+      continue
+    }
     const j = await readJournal($, join(wfDir, 'journal.jsonl'))
     done += j.answered.size
     let live = 0

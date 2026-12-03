@@ -18,7 +18,7 @@ Loop: 3 agents running (Review) · 47 done · verify: sign export in Safari · m
 
 Each run that finishes leaves a record of when every agent in it started. From those records, a phase's usual length is the median of how long it took over that workflow's last 10 runs, across all your projects. A stopped run counts only for the phases it got past. The time left is what remains of the current phase plus the usual length of each phase still to come. It reads `≥` when a phase to come has never finished before, `running long` once the current phase has gone past its usual length, and how long the run has been going (`25m in`) for a workflow that has never finished.
 
-It shows up by itself the moment a workflow starts in the chat (and comes back after Hide when the next one starts), updates every 5 seconds, and shows only while a workflow in the current session is active. An agent whose transcript hasn't changed in 10 minutes counts as gone, so a stopped workflow doesn't linger.
+It shows up by itself the moment a workflow starts in the chat (and comes back after Hide when the next one starts), updates every 5 seconds, and shows only while a workflow in the current session is active. A workflow that finishes or is stopped drops off at the next update, and an agent whose transcript hasn't changed in 10 minutes counts as gone, so a hung workflow doesn't linger either.
 
 ## How it works
 
