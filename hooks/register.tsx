@@ -38,8 +38,8 @@ const journals = new Map<string, Journal>()
 const agentStart = new Map<string, number>()
 /** Each run's workflow name and phase titles, from the script the Workflow tool saved for it. */
 const runMeta = new Map<string, { name: string; titles: string[] }>()
-/** Runs whose record is written: finished or stopped, never running again. */
-const ended = new Set<string>()
+/** A run's record is written as it ends, after its agents' last writes; this allows for a transcript flushed just after. */
+const RECORD_SLACK_MS = 5000
 let history: History = { files: {}, runs: {} }
 let order = 0
 let tick: { cancel: () => void } | undefined
@@ -351,6 +351,11 @@ async function refresh($: Engine): Promise<void> {
   const running: Started[] = []
   const timelines: LoopTimeline[] = []
   let done = 0
+  // Each ended run's record (<session>/workflows/<runId>.json) and when it was written.
+  const recordsDir = join(sessionDir, 'workflows')
+  const records = new Map<string, number>()
+  if (await $.fs.exists(recordsDir))
+    for (const f of await $.fs.list(recordsDir)) if (f.kind === 'file' && f.name.endsWith('.json')) records.set(f.name.slice(0, -5), f.mtimeMs)
   for (const wf of await $.fs.list(dir)) {
     if (wf.kind !== 'dir') continue
     const wfDir = join(dir, wf.name)
@@ -362,10 +367,9 @@ async function refresh($: Engine): Promise<void> {
     const newest = Math.max(journal.mtimeMs, ...[...moved.values()])
     if (now - newest > STALE_MS) continue
     // A run that finished or was stopped has its record: its "started" agents without a result are gone, not running.
-    if (ended.has(wf.name) || (await $.fs.exists(join(sessionDir, 'workflows', `${wf.name}.json`)))) {
-      ended.add(wf.name)
-      continue
-    }
+    // A resumed run keeps its id and its old record, so the record counts only when nothing in the run moved after it.
+    const record = records.get(wf.name)
+    if (record !== undefined && record + RECORD_SLACK_MS >= newest) continue
     const j = await readJournal($, join(wfDir, 'journal.jsonl'))
     done += j.answered.size
     let live = 0
