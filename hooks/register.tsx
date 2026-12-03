@@ -421,7 +421,18 @@ export const register: Register = on => {
     if (stored && stored.files && stored.runs) history = stored
     void scanHistory($).then(() => poll($))
     await poll($)
+    await $.command.register({ name: 'loop-agents', description: 'Show or hide the Loop line above the prompt' })
     return next(e)
+  })
+
+  // Hide tucks the line away; this brings it back (or hides it again) without waiting for the next workflow.
+  on('command.run', { command: 'loop-agents' }, async $ => {
+    const hidden = !(await read($, isHidden))
+    await update($, isHidden, () => hidden)
+    await poll($)
+    const snap = await read($, snapshot)
+    if (hidden) return { text: 'Loop line hidden. /loop-agents shows it again.' }
+    return { text: snap && snap.running ? 'Loop line shown.' : 'Loop line shown; it appears while a workflow runs.' }
   })
 
   // A workflow fired in the chat: show the line now instead of at the next tick, and bring it back if it was hidden for an
