@@ -18,7 +18,17 @@ Loop: 3 agents running (Review) · 47 done · verify: sign export in Safari · m
 
 Each run that finishes leaves a record of when every agent in it started. From those records, a phase's usual length is the median of how long it took over that workflow's last 10 runs, across all your projects. A stopped run counts only for the phases it got past. The time left is what remains of the current phase plus the usual length of each phase still to come. It reads `≥` when a phase to come has never finished before, `running long` once the current phase has gone past its usual length, and how long the run has been going (`25m in`) for a workflow that has never finished.
 
-It shows up by itself the moment a workflow starts in the chat (and comes back after Hide when the next one starts), updates every 5 seconds, and shows only while a workflow in the current session is active. `/loop-agents` shows the line again after Hide (or hides it), without waiting for the next workflow. A workflow that finishes or is stopped drops off at the next update, and an agent whose transcript hasn't changed in 10 minutes counts as gone, so a hung workflow doesn't linger either.
+It shows up by itself the moment a workflow starts in the chat (and comes back after Hide when the next one starts), updates every 5 seconds, and shows only while a workflow in the current session is active. `/loop-agents` shows the line again after Hide (or hides it), without waiting for the next workflow. `/loop-agents show` and `/loop-agents hide` set it outright. A workflow that finishes or is stopped drops off at the next update, and an agent whose transcript hasn't changed in 10 minutes counts as gone, so a hung workflow doesn't linger either.
+
+### Workflows inside workflows
+
+A workflow can run another as a step (`workflow()` in its script), the way a build loop hires a review squad for one task. The child's agents count in the line like any other, its time belongs to the parent phase it runs in, and the timeline names it: `dolf-daily · Build 3/5 ▸ super-squad · ~4h left`. Once a run has started a child, its time left comes from past runs that ran the same child, since those phases run far longer; until then, from every run.
+
+### Resync
+
+The timeline takes a workflow's name and phases from the copy of its script the Workflow tool saves. A workflow launched from a script file (`scriptPath`) gets no such copy, so the line remembers the file when the launch happens, and for a run that was already going it finds the launch in the session's transcript. A run it can't place yet shows its run id and is looked for again every 30 seconds, so the same run mends itself once the path turns up.
+
+`/loop-agents resync` starts the line over from disk for the runs going now: every journal read again, every run's name and phases looked up again, every past run's record read again. It answers with what it found, for example `dolf-daily · Sweep 2/5 · ~3h left (name and phases from the file it was launched from; estimate from 4 past runs)`. Use it when the line looks wrong on a running workflow, such as after a workflow's script or this mod was updated mid-run.
 
 ## How it works
 

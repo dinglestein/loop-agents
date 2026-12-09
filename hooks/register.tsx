@@ -21,23 +21,42 @@ const POLL_MS = 5000
 const CHUNK = 1024 * 1024
 /** Past runs are looked for at the start and this often after (a run that just finished joins the estimates). */
 const HISTORY_MS = 15 * 60 * 1000
-const HISTORY_KEY = 'history-v1'
+/** v2 (0.3): child workflows' agents no longer count as phases of their own, and each run notes the children it ran. */
+const HISTORY_KEY = 'history-v2'
 /** The newest this many runs of a workflow make its estimates; the store keeps at most HISTORY_CAP runs in all. */
 const SAMPLES = 10
 const HISTORY_CAP = 300
 
-type Started = { agentId: string; label: string; phase: string; order: number }
+/** `shown`: the phase as the band says it, for a child workflow's agent its parent's phase too ("Build ▸ super-squad"). */
+type Started = { agentId: string; label: string; phase: string; order: number; shown?: string }
 type Journal = { offset: number; carry: string; started: Map<string, Started>; answered: Set<string> }
 
-/** A past run, as far as estimates need it: how long each phase that finished took. */
-export type PastRun = { name: string; at: number; phases: Record<string, number> }
+/** A past run, as far as estimates need it: how long each phase that finished took, and the child workflows it ran. */
+export type PastRun = { name: string; at: number; phases: Record<string, number>; children?: string[] }
 type History = { files: Record<string, number>; runs: Record<string, PastRun> }
 
 const journals = new Map<string, Journal>()
 /** When each agent started: the first timestamp in its transcript, read once. */
 const agentStart = new Map<string, number>()
-/** Each run's workflow name and phase titles, from the script the Workflow tool saved for it. */
-const runMeta = new Map<string, { name: string; titles: string[] }>()
+
+/** A workflow run inside another (`workflow()` in a script) journals its agents in the parent's journal, and its record lists
+ * them, under the phase "▸ <child's name>"; its own phases aren't recorded. Its time is part of the parent phase it ran in. */
+const CHILD = '▸ '
+export const childOf = (phase: string): string => (phase.startsWith(CHILD) ? phase.slice(CHILD.length).trim() : '')
+
+/** Each run's workflow name and phase titles, and where they came from: the script the Workflow tool saved for it, the
+ * script file it was launched from (a launch by `scriptPath` saves no copy), or nowhere yet. */
+type Meta = { name: string; titles: string[]; source: 'saved' | 'path' | 'none'; at: number }
+const runMeta = new Map<string, Meta>()
+/** A run whose name and phases weren't found is looked for again this often, so the timeline mends itself on the same run. */
+const META_RETRY_MS = 30 * 1000
+/** Each run launched from a script file: run id -> the file, from the Workflow call (or the transcript), kept in the store. */
+const PATHS_KEY = 'paths-v1'
+const PATHS_CAP = 200
+let paths: Record<string, string> = {}
+/** How far the session's transcript has been read for Workflow launches, and the calls seen that haven't answered yet. */
+type Scan = { path: string; offset: number; carry: string; uses: Map<string, string> }
+let scan: Scan | undefined
 /** A run's record is written as it ends, after its agents' last writes; this allows for a transcript flushed just after. */
 const RECORD_SLACK_MS = 5000
 let history: History = { files: {}, runs: {} }
@@ -103,17 +122,92 @@ export function metaTitles(script: string): string[] {
   return [...phases.matchAll(/title\s*:\s*(['"`])((?:\\.|(?!\1).)*)\1/g)].map(m => m[2] ?? '')
 }
 
-/** The workflow's name and phases for a run, from the script saved as <session>/workflows/scripts/<name>-<runId>.js. */
-async function metaOf($: Engine, sessionDir: string, runId: string): Promise<{ name: string; titles: string[] }> {
+/** The workflow's name in a script's `meta`. */
+export function metaName(script: string): string {
+  const meta = script.match(/export const meta\s*=\s*\{[\s\S]*?\n\}/)?.[0] ?? ''
+  return meta.match(/^\s*name\s*:\s*(['"`])((?:\\.|(?!\1).)*)\1/m)?.[2] ?? ''
+}
+
+/** Workflow launches in transcript lines: each Workflow call with a `scriptPath`, matched to its answer's "Run ID: wf_…".
+ * `uses` carries the calls not answered yet from one batch of lines to the next. */
+export function workflowLaunches(lines: string[], uses: Map<string, string>): Record<string, string> {
+  const found: Record<string, string> = {}
+  for (const line of lines) {
+    if (!line.includes('"Workflow"') && !line.includes('Run ID: wf_')) continue
+    let row: { message?: { content?: unknown } }
+    try {
+      row = JSON.parse(line)
+    } catch {
+      continue
+    }
+    const content = row?.message?.content
+    if (!Array.isArray(content)) continue
+    for (const c of content as { type?: string; id?: string; name?: string; input?: { scriptPath?: unknown }; tool_use_id?: string; content?: unknown }[]) {
+      if (c?.type === 'tool_use' && c.name === 'Workflow' && c.id && typeof c.input?.scriptPath === 'string') uses.set(c.id, c.input.scriptPath)
+      else if (c?.type === 'tool_result' && c.tool_use_id && uses.has(c.tool_use_id)) {
+        const text = typeof c.content === 'string' ? c.content : JSON.stringify(c.content ?? '')
+        const id = text.match(/Run ID: (wf_[\w-]+)/)?.[1]
+        if (id) found[id] = uses.get(c.tool_use_id)!
+        uses.delete(c.tool_use_id)
+      }
+    }
+  }
+  return found
+}
+
+async function rememberPaths($: Engine, found: Record<string, string>): Promise<void> {
+  if (!Object.keys(found).length) return
+  paths = Object.fromEntries(Object.entries({ ...paths, ...found }).slice(-PATHS_CAP))
+  await $.store.set(PATHS_KEY, paths)
+}
+
+/** A run's script file from the session's transcript, for a run launched before this version was loaded (or while it
+ * wasn't): reads only what the transcript gained since the last look. */
+async function pathFromTranscript($: Engine, runId: string): Promise<string | undefined> {
+  const { transcriptPath } = await $.session.info()
+  if (!scan || scan.path !== transcriptPath) scan = { path: transcriptPath, offset: 0, carry: '', uses: new Map() }
+  const { size } = await $.fs.stat(transcriptPath)
+  if (size < scan.offset) scan = { path: transcriptPath, offset: 0, carry: '', uses: new Map() }
+  const found: Record<string, string> = {}
+  while (scan.offset < size) {
+    const length = Math.min(CHUNK, size - scan.offset)
+    const text = (await $.fs.read(transcriptPath, { offset: scan.offset, length })) as string
+    scan.offset += length
+    const lines = (scan.carry + text).split('\n')
+    scan.carry = lines.pop() ?? ''
+    Object.assign(found, workflowLaunches(lines, scan.uses))
+  }
+  await rememberPaths($, found)
+  return paths[runId]
+}
+
+/**
+ * The workflow's name and phases for a run: from the script saved as <session>/workflows/scripts/<name>-<runId>.js, else
+ * from the script file it was launched from. Found nowhere, the run id stands for the name and the phases come from the
+ * journal, and it's looked for again after META_RETRY_MS: the same run gets its timeline once the path turns up.
+ */
+async function metaOf($: Engine, sessionDir: string, runId: string, now: number): Promise<Meta> {
   const known = runMeta.get(runId)
-  if (known) return known
-  let meta = { name: runId, titles: [] as string[] }
+  if (known && (known.source !== 'none' || now - known.at < META_RETRY_MS)) return known
+  let meta: Meta = { name: runId, titles: [], source: 'none', at: now }
   try {
     const dir = join(sessionDir, 'workflows', 'scripts')
     const file = (await $.fs.list(dir)).find(f => f.name.endsWith(`-${runId}.js`))
-    if (file) meta = { name: file.name.slice(0, -(runId.length + 4)), titles: metaTitles((await $.fs.read(join(dir, file.name))) as string) }
+    if (file) meta = { name: file.name.slice(0, -(runId.length + 4)), titles: metaTitles((await $.fs.read(join(dir, file.name))) as string), source: 'saved', at: now }
   } catch {
-    // no saved script: the run id stands for the name, the phases come from the journal
+    // no saved scripts folder: try the launch's own file
+  }
+  if (meta.source === 'none') {
+    try {
+      const path = paths[runId] ?? (await pathFromTranscript($, runId))
+      if (path) {
+        const script = (await $.fs.read(path)) as string
+        const base = path.replace(/\\/g, '/').split('/').pop()!.replace(/\.[cm]?[jt]s$/, '')
+        meta = { name: metaName(script) || base, titles: metaTitles(script), source: 'path', at: now }
+      }
+    } catch {
+      // the file moved or can't be read: try again later
+    }
   }
   runMeta.set(runId, meta)
   return meta
@@ -135,7 +229,8 @@ type RunRecord = {
 export function phasesOfRun(d: RunRecord): Record<string, number> {
   const starts = new Map<string, number>()
   for (const p of d.workflowProgress ?? []) {
-    if (p.type !== 'workflow_agent' || !p.phaseTitle || typeof p.startedAt !== 'number') continue
+    // A child workflow's agents ran inside a parent phase: its time is that phase's, not a phase of its own.
+    if (p.type !== 'workflow_agent' || !p.phaseTitle || childOf(p.phaseTitle) || typeof p.startedAt !== 'number') continue
     starts.set(p.phaseTitle, Math.min(starts.get(p.phaseTitle) ?? Infinity, p.startedAt))
   }
   const titles = (d.phases ?? []).map(p => p.title).filter(t => starts.has(t))
@@ -151,6 +246,13 @@ export function phasesOfRun(d: RunRecord): Record<string, number> {
   return out
 }
 
+/** The child workflows a run ran ("super-squad"), from its record. */
+export function childrenOfRun(d: RunRecord): string[] {
+  const out = new Set<string>()
+  for (const p of d.workflowProgress ?? []) if (p.type === 'workflow_agent' && p.phaseTitle && childOf(p.phaseTitle)) out.add(childOf(p.phaseTitle))
+  return [...out]
+}
+
 const median = (xs: number[]) => {
   if (!xs.length) return null
   const s = [...xs].sort((a, b) => a - b)
@@ -158,16 +260,22 @@ const median = (xs: number[]) => {
   return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2
 }
 
-/** Each phase's usual length for a workflow: the median of its newest runs that went through that phase. */
-export function estimates(runs: PastRun[], name: string): { byPhase: Map<string, number>; runs: number } {
+/**
+ * Each phase's usual length for a workflow: the median of its newest runs that went through that phase. Once a live run has
+ * started a child workflow (the loop hiring the Super Squad), it is measured against past runs that ran the same children,
+ * since those phases run far longer; a phase none of them reached falls back to every run.
+ */
+export function estimates(runs: PastRun[], name: string, children: string[] = []): { byPhase: Map<string, number>; runs: number } {
   const mine = runs.filter(r => r.name === name).sort((a, b) => b.at - a.at)
+  const alike = children.length ? mine.filter(r => children.every(c => r.children?.includes(c))) : mine
   const byPhase = new Map<string, number>()
   const titles = new Set(mine.flatMap(r => Object.keys(r.phases)))
   for (const t of titles) {
-    const m = median(mine.filter(r => t in r.phases).slice(0, SAMPLES).map(r => r.phases[t]!))
+    const pool = alike.some(r => t in r.phases) ? alike : mine
+    const m = median(pool.filter(r => t in r.phases).slice(0, SAMPLES).map(r => r.phases[t]!))
     if (m !== null) byPhase.set(t, m)
   }
-  return { byPhase, runs: mine.length }
+  return { byPhase, runs: alike.length || mine.length }
 }
 
 /**
@@ -182,8 +290,10 @@ export function timelineOf(args: {
   current: string
   now: number
   estimate: { byPhase: Map<string, number>; runs: number }
+  child?: string
+  source?: 'saved' | 'path' | 'none'
 }): LoopTimeline {
-  const { runId, name, starts, current, now, estimate } = args
+  const { runId, name, starts, current, now, estimate, child, source } = args
   const titles = [...args.titles]
   for (const t of starts.keys()) if (!titles.includes(t)) titles.push(t)
   const k = Math.max(0, titles.indexOf(current))
@@ -211,6 +321,8 @@ export function timelineOf(args: {
     isLowerBound: leftMs !== null && (here?.estMs == null || later.some(p => p.estMs == null)),
     isOver,
     runs: estimate.runs,
+    ...(child ? { child } : {}),
+    ...(source ? { source } : {}),
   }
 }
 
@@ -226,7 +338,7 @@ export function duration(ms: number): string {
 export function caption(t: LoopTimeline): string {
   const k = t.phases.findIndex(p => p.state === 'now')
   const here = t.phases[k]
-  const where = here ? `${here.title} ${k + 1}/${t.phases.length}` : ''
+  const where = here ? `${here.title} ${k + 1}/${t.phases.length}${t.child ? ` ▸ ${t.child}` : ''}` : ''
   const left =
     t.leftMs === null
       ? `${duration(t.elapsedMs)} in`
@@ -317,7 +429,9 @@ async function scanHistory($: Engine): Promise<void> {
           try {
             const d = JSON.parse((await $.fs.read(path)) as string) as RunRecord
             const phases = phasesOfRun(d)
-            if (d.workflowName && Object.keys(phases).length) history.runs[f.name.slice(0, -5)] = { name: d.workflowName, at: d.startTime ?? f.mtimeMs, phases }
+            const children = childrenOfRun(d)
+            if (d.workflowName && Object.keys(phases).length)
+              history.runs[f.name.slice(0, -5)] = { name: d.workflowName, at: d.startTime ?? f.mtimeMs, phases, ...(children.length ? { children } : {}) }
           } catch {
             // a record mid-write: read again next time
             continue
@@ -372,23 +486,28 @@ async function refresh($: Engine): Promise<void> {
     if (record !== undefined && record + RECORD_SLACK_MS >= newest) continue
     const j = await readJournal($, join(wfDir, 'journal.jsonl'))
     done += j.answered.size
-    let live = 0
+    const mine: Started[] = []
     for (const [key, s] of j.started) {
       if (j.answered.has(key)) continue
       const at = moved.get(s.agentId) ?? journal.mtimeMs
-      if (now - at <= STALE_MS) {
-        running.push(s)
-        live++
-      }
+      if (now - at <= STALE_MS) mine.push(s)
     }
-    if (!live) continue
-    // Where this run is: each phase's first start, and the furthest phase an agent has started in.
-    const meta = await metaOf($, sessionDir, wf.name)
+    running.push(...mine)
+    if (!mine.length) continue
+    // Where this run is: each phase's first start, and the furthest phase an agent has started in. A child workflow's
+    // agents belong to the parent phase they run in, so they move nothing; the children it has started are noted.
+    const meta = await metaOf($, sessionDir, wf.name, now)
     const starts = new Map<string, number>()
+    const children: string[] = []
     let furthest = ''
     let furthestAt = -1
     for (const s of j.started.values()) {
       if (!s.phase) continue
+      const kid = childOf(s.phase)
+      if (kid) {
+        if (!children.includes(kid)) children.push(kid)
+        continue
+      }
       const at = await startOf($, wfDir, s.agentId)
       if (at !== null) starts.set(s.phase, Math.min(starts.get(s.phase) ?? Infinity, at))
       const rank = meta.titles.indexOf(s.phase)
@@ -398,12 +517,29 @@ async function refresh($: Engine): Promise<void> {
         furthest = s.phase
       }
     }
+    // The child running now, if any: the newest running agent's in a child phase. Its agents read "Build ▸ super-squad".
+    const childNow = [...mine].sort((a, b) => b.order - a.order).map(s => childOf(s.phase)).find(Boolean) ?? ''
+    for (const s of mine) s.shown = childOf(s.phase) && furthest ? `${furthest} ${s.phase}` : s.phase
     if (!starts.size) continue
-    timelines.push(timelineOf({ runId: wf.name, name: meta.name, titles: meta.titles, starts, current: furthest, now, estimate: estimates(Object.values(history.runs), meta.name) }))
+    timelines.push(
+      timelineOf({
+        runId: wf.name,
+        name: meta.name,
+        titles: meta.titles,
+        starts,
+        current: furthest,
+        now,
+        estimate: estimates(Object.values(history.runs), meta.name, children),
+        child: childNow,
+        source: meta.source,
+      }),
+    )
   }
   running.sort((a, b) => b.order - a.order)
   const next: LoopSnapshot | null =
-    running.length || done ? { running: running.length, phase: running[0]?.phase ?? '', labels: running.slice(0, 3).map(r => r.label), done, timelines } : null
+    running.length || done
+      ? { running: running.length, phase: running[0]?.shown ?? running[0]?.phase ?? '', labels: running.slice(0, 3).map(r => r.label), done, timelines }
+      : null
   await update($, snapshot, () => next)
 }
 
@@ -415,6 +551,30 @@ async function poll($: Engine): Promise<void> {
   }
 }
 
+/**
+ * Starts over from what's on disk, for the runs going now: every journal read again from its start, every run's name and
+ * phases looked up again (saved script, launch file, transcript), and the past runs' records all read again. For when the
+ * line has gone wrong on a run (a launch it couldn't place, a workflow edited or a version updated mid-run).
+ */
+async function resync($: Engine): Promise<string> {
+  journals.clear()
+  agentStart.clear()
+  runMeta.clear()
+  scan = undefined
+  history = { files: {}, runs: {} }
+  await $.store.set(HISTORY_KEY, history)
+  await scanHistory($)
+  await poll($)
+  const snap = await read($, snapshot)
+  const lines = (snap?.timelines ?? []).map(t => {
+    const from = t.source === 'saved' ? 'the script the Workflow tool saved' : t.source === 'path' ? 'the file it was launched from' : 'nowhere yet: the run id stands in, looked for again every 30s'
+    return `${caption(t)} (name and phases from ${from}; estimate from ${t.runs} past run${t.runs === 1 ? '' : 's'})`
+  })
+  const past = Object.keys(history.runs).length
+  if (!lines.length) return `Resynced: no workflow running now. ${past} past run${past === 1 ? '' : 's'} read for estimates.`
+  return [`Resynced: ${snap!.running} agent${snap!.running === 1 ? '' : 's'} running, ${past} past runs read.`, ...lines.map(l => `- ${l}`)].join('\n')
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     tick?.cancel()
@@ -423,15 +583,23 @@ export const register: Register = on => {
     historyTick = $.clock.every(HISTORY_MS, () => scanHistory($))
     const stored = (await $.store.get(HISTORY_KEY)) as History | undefined
     if (stored && stored.files && stored.runs) history = stored
+    const known = (await $.store.get(PATHS_KEY)) as Record<string, string> | undefined
+    if (known && typeof known === 'object') paths = known
     void scanHistory($).then(() => poll($))
     await poll($)
-    await $.command.register({ name: 'loop-agents', description: 'Show or hide the Loop line above the prompt' })
+    await $.command.register({ name: 'loop-agents', description: 'Show or hide the Loop line above the prompt; "resync" rereads the running workflows from disk' })
     return next(e)
   })
 
-  // Hide tucks the line away; this brings it back (or hides it again) without waiting for the next workflow.
-  on('command.run', { command: 'loop-agents' }, async $ => {
-    const hidden = !(await read($, isHidden))
+  // Hide tucks the line away; this brings it back (or hides it again) without waiting for the next workflow. "resync" starts
+  // the line over from disk for the runs going now; "show" and "hide" set it outright.
+  on('command.run', { command: 'loop-agents' }, async ($, e) => {
+    const arg = (e.args ?? '').trim().toLowerCase()
+    if (arg === 'resync' || arg === 'sync' || arg === 'refresh') {
+      await update($, isHidden, () => false)
+      return { text: await resync($) }
+    }
+    const hidden = arg === 'hide' ? true : arg === 'show' ? false : !(await read($, isHidden))
     await update($, isHidden, () => hidden)
     await poll($)
     const snap = await read($, snapshot)
@@ -440,10 +608,17 @@ export const register: Register = on => {
   })
 
   // A workflow fired in the chat: show the line now instead of at the next tick, and bring it back if it was hidden for an
-  // earlier run (Hide is for the run on screen, not every loop after it).
+  // earlier run (Hide is for the run on screen, not every loop after it). A launch from a script file saves no copy of the
+  // script, so its path is kept against the run id the answer names: the timeline gets the workflow's name and phases.
   on('tool.call', { tool: 'Workflow' }, async ($, e, next) => {
     const ran = await next(e)
     if (ran.deny === undefined && ran.isError !== true) {
+      const scriptPath = (e as unknown as { scriptPath?: unknown }).scriptPath
+      const id = JSON.stringify(ran.result ?? '').match(/Run ID: (wf_[\w-]+)/)?.[1]
+      if (id && typeof scriptPath === 'string') {
+        await rememberPaths($, { [id]: scriptPath })
+        runMeta.delete(id)
+      }
       await update($, isHidden, () => false)
       await poll($)
     }
