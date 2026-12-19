@@ -27,7 +27,7 @@ export type LoopTimeline = {
   child?: string
   /** Where the name and phases came from: the script the Workflow tool saved, the script file it was launched from (found
    * when it was launched or, for a run already going, in the session's transcript), or nowhere yet. Absent before 0.3. */
-  source?: 'saved' | 'path' | 'none'
+  source?: 'saved' | 'path' | 'none' | 'shift'
 }
 
 export type LoopSnapshot = {

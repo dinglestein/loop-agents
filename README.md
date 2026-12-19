@@ -24,11 +24,17 @@ It shows up by itself the moment a workflow starts in the chat (and comes back a
 
 A workflow can run another as a step (`workflow()` in its script), the way a build loop hires a review squad for one task. The child's agents count in the line like any other, its time belongs to the parent phase it runs in, and the timeline names it: `dolf-daily · Build 3/5 ▸ super-squad · ~4h left`. Once a run has started a child, its time left comes from past runs that ran the same child, since those phases run far longer; until then, from every run.
 
+### The second shift
+
+The second shift (`shift.mjs`) is a plain script, not a workflow, so it leaves no journal. The line reads its folder instead: `state.json` for the jobs, `shift.lock` for whether a shift is running, and the step logs in `logs/` for where each job is. Each running job counts as one agent and gets its own timeline, `second-shift trace-team-5-join (glm) · Build 1/4 · ~3h left`, with the steps Build, Test, Peer review and, for a task with a bench gate, Gate. Its time left comes from the step lengths of finished jobs of the same sort (gated or not). It shows in every session, whatever chat started the shift.
+
+The folder is found by itself: any folder a shell command ran `shift.mjs` from is remembered, and the `second-shift` folder beside the session's project and the one under `~/Documents/WORK/disc-golf-prototypes` are always looked at. A job that has been going for more than 10 hours, or a shift whose lock is empty, counts as gone.
+
 ### Resync
 
 The timeline takes a workflow's name and phases from the copy of its script the Workflow tool saves. A workflow launched from a script file (`scriptPath`) gets no such copy, so the line remembers the file when the launch happens, and for a run that was already going it finds the launch in the session's transcript. A run it can't place yet shows its run id and is looked for again every 30 seconds, so the same run mends itself once the path turns up.
 
-`/loop-agents resync` starts the line over from disk for the runs going now: every journal read again, every run's name and phases looked up again, every past run's record read again. It answers with what it found, for example `dolf-daily · Sweep 2/5 · ~3h left (name and phases from the file it was launched from; estimate from 4 past runs)`. Use it when the line looks wrong on a running workflow, such as after a workflow's script or this mod was updated mid-run.
+`/loop-agents resync` starts the line over from disk for the runs going now: every journal read again, every run's name and phases looked up again, every past run's record read again (after any scan already going has finished), and the second shift's folder read again. It answers with what it found, for example `dolf-daily · Sweep 2/5 · ~3h left (name and phases from the file it was launched from; estimate from 4 past runs)`. Use it when the line looks wrong on a running workflow, such as after a workflow's script or this mod was updated mid-run.
 
 ## How it works
 

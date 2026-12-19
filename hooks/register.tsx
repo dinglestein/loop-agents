@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, FsEntry, Register } from 'claude-code'
 
 import type { LoopSnapshot, LoopTimeline, PhaseBar } from '../types'
+import { clearShiftCache, readShift, shiftDirOf, shiftEstimate, titlesOf } from './shift'
 
 // The built-in agents chip counts only agents this chat started itself, so a workflow's agents (its builders, reviewers
 // and verifiers) show as 0. This reads the workflows' journals beside the session's transcript instead:
@@ -63,7 +64,10 @@ let history: History = { files: {}, runs: {} }
 let order = 0
 let tick: { cancel: () => void } | undefined
 let historyTick: { cancel: () => void } | undefined
-let scanning = false
+let scanning: Promise<void> | undefined
+/** Second-shift folders seen in shell commands that ran shift.mjs, kept in the store; two defaults are always looked at. */
+const SHIFT_DIRS_KEY = 'shift-dirs-v1'
+let shiftDirs: string[] = []
 
 const join = (...parts: string[]) => parts.join('/').replace(/\\/g, '/')
 const parent = (path: string) => path.replace(/\\/g, '/').replace(/\/[^/]*\/?$/, '')
@@ -397,9 +401,13 @@ export function timelineCells(t: LoopTimeline, cells = 24): { done: string; now:
 }
 
 /** Past runs, from every project's sessions; each record read once, then kept in the plugin's store. */
-async function scanHistory($: Engine): Promise<void> {
-  if (scanning) return
-  scanning = true
+/** One scan at a time: a second caller waits for the one going (resync used to find the start-up scan going and read nothing). */
+function scanHistory($: Engine): Promise<void> {
+  if (!scanning) scanning = scanHistoryOnce($).finally(() => (scanning = undefined))
+  return scanning
+}
+
+async function scanHistoryOnce($: Engine): Promise<void> {
   try {
     const stored = (await $.store.get(HISTORY_KEY)) as History | undefined
     if (stored && stored.files && stored.runs) history = stored
@@ -448,19 +456,62 @@ async function scanHistory($: Engine): Promise<void> {
     }
   } catch {
     // no projects folder to read: the timelines show without estimates
-  } finally {
-    scanning = false
   }
+}
+
+/** Where to look for a second shift: folders seen in commands, the sibling of this project, and the usual one under home. */
+function shiftCandidates(transcriptPath: string, cwd: string): string[] {
+  const home = parent(parent(parent(parent(transcriptPath))))
+  const out = [...shiftDirs, join(parent(cwd), 'second-shift'), join(home, 'Documents', 'WORK', 'disc-golf-prototypes', 'second-shift')]
+  return [...new Set(out.map(d => d.replace(/\\/g, '/').replace(/\/$/, '')))]
+}
+
+async function rememberShiftDir($: Engine, dir: string): Promise<void> {
+  if (shiftDirs.includes(dir)) return
+  shiftDirs = [...shiftDirs, dir].slice(-10)
+  await $.store.set(SHIFT_DIRS_KEY, shiftDirs)
+}
+
+/** The second shift's running jobs, each as an agent for the line and a timeline of its steps. */
+async function shiftPart($: Engine, transcriptPath: string, cwd: string, now: number): Promise<{ running: Started[]; timelines: LoopTimeline[]; done: number }> {
+  const running: Started[] = []
+  const timelines: LoopTimeline[] = []
+  let done = 0
+  const seen = new Set<string>()
+  for (const dir of shiftCandidates(transcriptPath, cwd)) {
+    let view
+    try {
+      view = await readShift($, dir, now)
+    } catch {
+      continue
+    }
+    if (!view || !view.jobs.length) continue
+    done += view.done
+    for (const job of view.jobs) {
+      if (seen.has(job.id)) continue
+      seen.add(job.id)
+      running.push({ agentId: `shift:${job.id}`, label: `${job.who}: ${job.title}`, phase: `${job.current} (second-shift)`, order: job.started })
+      timelines.push({
+        ...timelineOf({
+          runId: `shift:${job.run}:${job.id}`,
+          name: `second-shift ${job.id} (${job.who})`,
+          titles: titlesOf(job.gated),
+          starts: job.starts,
+          current: job.current,
+          now,
+          estimate: shiftEstimate(view.past, job.gated),
+        }),
+        source: 'shift',
+      })
+    }
+  }
+  return { running, timelines, done }
 }
 
 async function refresh($: Engine): Promise<void> {
   const { transcriptPath } = await $.session.info()
   const sessionDir = transcriptPath.replace(/\.jsonl$/, '')
   const dir = join(sessionDir, 'subagents', 'workflows')
-  if (!(await $.fs.exists(dir))) {
-    await update($, snapshot, () => null)
-    return
-  }
   const now = await $.clock.now()
   const running: Started[] = []
   const timelines: LoopTimeline[] = []
@@ -470,7 +521,7 @@ async function refresh($: Engine): Promise<void> {
   const records = new Map<string, number>()
   if (await $.fs.exists(recordsDir))
     for (const f of await $.fs.list(recordsDir)) if (f.kind === 'file' && f.name.endsWith('.json')) records.set(f.name.slice(0, -5), f.mtimeMs)
-  for (const wf of await $.fs.list(dir)) {
+  for (const wf of (await $.fs.exists(dir)) ? await $.fs.list(dir) : []) {
     if (wf.kind !== 'dir') continue
     const wfDir = join(dir, wf.name)
     const files = await $.fs.list(wfDir)
@@ -535,7 +586,13 @@ async function refresh($: Engine): Promise<void> {
       }),
     )
   }
+  const cwd = await $.session.cwd().catch(() => '')
+  const shift = await shiftPart($, transcriptPath, cwd, now)
+  done += shift.done
+  timelines.push(...shift.timelines)
+  // Workflow agents first (newest first), then the shift's jobs, newest first.
   running.sort((a, b) => b.order - a.order)
+  running.push(...shift.running.sort((a, b) => b.order - a.order))
   const next: LoopSnapshot | null =
     running.length || done
       ? { running: running.length, phase: running[0]?.shown ?? running[0]?.phase ?? '', labels: running.slice(0, 3).map(r => r.label), done, timelines }
@@ -561,17 +618,21 @@ async function resync($: Engine): Promise<string> {
   agentStart.clear()
   runMeta.clear()
   scan = undefined
+  clearShiftCache()
+  // Let a scan already going finish first, or it would write its old history back over the fresh one.
+  await scanHistory($)
   history = { files: {}, runs: {} }
   await $.store.set(HISTORY_KEY, history)
   await scanHistory($)
   await poll($)
   const snap = await read($, snapshot)
   const lines = (snap?.timelines ?? []).map(t => {
+    if (t.source === 'shift') return `${caption(t)} (step from its logs; estimate from ${t.runs} finished job${t.runs === 1 ? '' : 's'} like it)`
     const from = t.source === 'saved' ? 'the script the Workflow tool saved' : t.source === 'path' ? 'the file it was launched from' : 'nowhere yet: the run id stands in, looked for again every 30s'
     return `${caption(t)} (name and phases from ${from}; estimate from ${t.runs} past run${t.runs === 1 ? '' : 's'})`
   })
   const past = Object.keys(history.runs).length
-  if (!lines.length) return `Resynced: no workflow running now. ${past} past run${past === 1 ? '' : 's'} read for estimates.`
+  if (!lines.length) return `Resynced: no workflow or second-shift job running now. ${past} past run${past === 1 ? '' : 's'} read for estimates.`
   return [`Resynced: ${snap!.running} agent${snap!.running === 1 ? '' : 's'} running, ${past} past runs read.`, ...lines.map(l => `- ${l}`)].join('\n')
 }
 
@@ -585,6 +646,8 @@ export const register: Register = on => {
     if (stored && stored.files && stored.runs) history = stored
     const known = (await $.store.get(PATHS_KEY)) as Record<string, string> | undefined
     if (known && typeof known === 'object') paths = known
+    const dirs = (await $.store.get(SHIFT_DIRS_KEY)) as string[] | undefined
+    if (Array.isArray(dirs)) shiftDirs = dirs.filter(d => typeof d === 'string')
     void scanHistory($).then(() => poll($))
     await poll($)
     await $.command.register({ name: 'loop-agents', description: 'Show or hide the Loop line above the prompt; "resync" rereads the running workflows from disk' })
@@ -619,6 +682,19 @@ export const register: Register = on => {
         await rememberPaths($, { [id]: scriptPath })
         runMeta.delete(id)
       }
+      await update($, isHidden, () => false)
+      await poll($)
+    }
+    return ran
+  })
+
+  // A shell command that runs the second shift (shift.mjs) names its folder: watch that folder from now on.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const command = (e as unknown as { command?: unknown }).command
+    const dir = typeof command === 'string' ? shiftDirOf(command) : undefined
+    if (dir) await rememberShiftDir($, dir)
+    const ran = await next(e)
+    if (dir) {
       await update($, isHidden, () => false)
       await poll($)
     }
